@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -13,12 +13,12 @@ pub struct Args {
     pub path: PathBuf,
 
     /// Reel duration in seconds.
-    #[arg(long, value_name = "SECONDS")]
+    #[arg(long, value_name = "SECONDS", default_value_t = 30.0)]
     pub duration: f64,
 
     /// Local audio/video path or a YouTube/video URL to use as the soundtrack.
     #[arg(long, value_name = "PATH_OR_URL")]
-    pub song: String,
+    pub song: Option<String>,
 
     /// Output mp4 path. It must not be inside the input folder.
     #[arg(short, long, value_name = "FILE", default_value = "reel.mp4")]
@@ -31,6 +31,10 @@ pub struct Args {
     /// Output video height. Must be even for broad codec compatibility.
     #[arg(long, default_value_t = 1920)]
     pub height: u32,
+
+    /// Output frames per second.
+    #[arg(long, default_value_t = 30)]
+    pub fps: u32,
 
     /// Minimum random segment duration in seconds.
     #[arg(long, default_value_t = 1.5)]
@@ -48,9 +52,65 @@ pub struct Args {
     #[arg(long, default_value_t = 0.45)]
     pub collage_chance: f64,
 
+    /// Minimum images used when a collage segment is chosen.
+    #[arg(long, default_value_t = 1)]
+    pub min_images_per_collage: usize,
+
+    /// Maximum images used when a collage segment is chosen.
+    #[arg(long, default_value_t = 4)]
+    pub max_images_per_collage: usize,
+
+    /// Avoid reusing the same source video for this many recent video segments when possible.
+    #[arg(long, default_value_t = 2)]
+    pub avoid_repeat_window: usize,
+
+    /// Visual transition between segments.
+    #[arg(long, value_enum, default_value_t = CliTransition::Fade)]
+    pub transition: CliTransition,
+
+    /// Fade transition duration in seconds. Use 0 with --transition fade to disable the fade.
+    #[arg(long, default_value_t = 0.25)]
+    pub transition_duration: f64,
+
+    /// Soundtrack volume multiplier.
+    #[arg(long, default_value_t = 1.0)]
+    pub soundtrack_volume: f64,
+
+    /// Source-video audio volume multiplier under the soundtrack.
+    #[arg(long, default_value_t = 0.35)]
+    pub clip_volume: f64,
+
+    /// Normalize mixed audio when combining soundtrack and source-video audio.
+    #[arg(long)]
+    pub normalize_audio: bool,
+
+    /// Encoder preference. Auto tries available hardware encoders before libx264.
+    #[arg(long, value_enum, default_value_t = CliEncoder::Auto)]
+    pub encoder: CliEncoder,
+
+    /// Use a specific FFmpeg video encoder by name. Overrides --encoder and falls back to libx264 on failure.
+    #[arg(long, value_name = "FFMPEG_ENCODER")]
+    pub encoder_name: Option<String>,
+
+    /// libx264 CRF value used by the software encoder. Lower is higher quality.
+    #[arg(long, default_value_t = 20)]
+    pub crf: u8,
+
+    /// libx264 preset used by the software encoder.
+    #[arg(long, default_value = "veryfast")]
+    pub preset: String,
+
+    /// Target bitrate used by hardware encoders.
+    #[arg(long, default_value = "8000k")]
+    pub hardware_bitrate: String,
+
     /// Reproducible random seed.
     #[arg(long)]
     pub seed: Option<u64>,
+
+    /// Print the generated plan and exit without invoking FFmpeg.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 impl Args {
@@ -63,6 +123,10 @@ impl Args {
         anyhow::ensure!(
             self.width.is_multiple_of(2) && self.height.is_multiple_of(2),
             "--width and --height must be even"
+        );
+        anyhow::ensure!(
+            (1..=120).contains(&self.fps),
+            "--fps must be between 1 and 120"
         );
         anyhow::ensure!(
             self.min_segment > 0.0,
@@ -83,7 +147,58 @@ impl Args {
             (0.0..=1.0).contains(&self.collage_chance),
             "--collage-chance must be between 0 and 1"
         );
+        anyhow::ensure!(
+            self.min_images_per_collage > 0,
+            "--min-images-per-collage must be greater than 0"
+        );
+        anyhow::ensure!(
+            self.max_images_per_collage >= self.min_images_per_collage,
+            "--max-images-per-collage must be greater than or equal to --min-images-per-collage"
+        );
+        anyhow::ensure!(
+            self.transition_duration >= 0.0,
+            "--transition-duration must be greater than or equal to 0"
+        );
+        anyhow::ensure!(
+            self.soundtrack_volume >= 0.0,
+            "--soundtrack-volume must be greater than or equal to 0"
+        );
+        anyhow::ensure!(
+            self.clip_volume >= 0.0,
+            "--clip-volume must be greater than or equal to 0"
+        );
+        anyhow::ensure!(
+            (0..=51).contains(&self.crf),
+            "--crf must be between 0 and 51"
+        );
+        anyhow::ensure!(!self.preset.trim().is_empty(), "--preset cannot be empty");
+        anyhow::ensure!(
+            !self.hardware_bitrate.trim().is_empty(),
+            "--hardware-bitrate cannot be empty"
+        );
+        if let Some(encoder_name) = &self.encoder_name {
+            anyhow::ensure!(
+                !encoder_name.trim().is_empty(),
+                "--encoder-name cannot be empty"
+            );
+        }
 
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliTransition {
+    None,
+    Fade,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliEncoder {
+    Auto,
+    Software,
+    Videotoolbox,
+    Nvenc,
+    Qsv,
+    Amf,
 }

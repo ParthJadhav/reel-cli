@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{collections::VecDeque, path::PathBuf};
 
 use rand::{Rng, SeedableRng, prelude::IndexedRandom};
 use rand_chacha::ChaCha8Rng;
@@ -12,11 +12,15 @@ pub struct PlanOptions {
     pub max_segment: f64,
     pub segments: Option<usize>,
     pub collage_chance: f64,
+    pub min_images_per_collage: usize,
+    pub max_images_per_collage: usize,
+    pub avoid_repeat_window: usize,
     pub seed: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ReelPlan {
+    pub seed: u64,
     pub segments: Vec<Segment>,
 }
 
@@ -39,6 +43,7 @@ pub enum SegmentKind {
 }
 
 pub fn build_plan(inventory: &MediaInventory, options: &PlanOptions) -> anyhow::Result<ReelPlan> {
+    validate_options(options)?;
     anyhow::ensure!(
         !inventory.is_empty(),
         "no supported images or videos found in input folder"
@@ -47,23 +52,52 @@ pub fn build_plan(inventory: &MediaInventory, options: &PlanOptions) -> anyhow::
     let seed = options.seed.unwrap_or_else(rand::random);
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let mut segments = Vec::new();
+    let mut recent_videos = VecDeque::new();
     let durations = segment_durations(&mut rng, options)?;
 
     for desired in durations {
         let use_collage = choose_collage(&mut rng, inventory, options.collage_chance);
 
         let segment = if use_collage {
-            build_collage_segment(&mut rng, &inventory.images, desired)?
+            build_collage_segment(&mut rng, &inventory.images, desired, options)?
         } else {
-            build_video_segment(&mut rng, &inventory.videos, desired)
-                .or_else(|| build_collage_segment(&mut rng, &inventory.images, desired).ok())
+            build_video_segment(&mut rng, &inventory.videos, desired, &recent_videos)
+                .or_else(|| {
+                    build_collage_segment(&mut rng, &inventory.images, desired, options).ok()
+                })
                 .ok_or_else(|| anyhow::anyhow!("no usable videos or images found"))?
         };
 
+        remember_video(&segment, options.avoid_repeat_window, &mut recent_videos);
         segments.push(segment);
     }
 
-    Ok(ReelPlan { segments })
+    Ok(ReelPlan { seed, segments })
+}
+
+fn validate_options(options: &PlanOptions) -> anyhow::Result<()> {
+    anyhow::ensure!(options.duration > 0.0, "duration must be greater than 0");
+    anyhow::ensure!(
+        options.min_segment > 0.0,
+        "min_segment must be greater than 0"
+    );
+    anyhow::ensure!(
+        options.max_segment >= options.min_segment,
+        "max_segment must be greater than or equal to min_segment"
+    );
+    anyhow::ensure!(
+        (0.0..=1.0).contains(&options.collage_chance),
+        "collage_chance must be between 0 and 1"
+    );
+    anyhow::ensure!(
+        options.min_images_per_collage > 0,
+        "min_images_per_collage must be greater than 0"
+    );
+    anyhow::ensure!(
+        options.max_images_per_collage >= options.min_images_per_collage,
+        "max_images_per_collage must be greater than or equal to min_images_per_collage"
+    );
+    Ok(())
 }
 
 fn segment_durations(rng: &mut ChaCha8Rng, options: &PlanOptions) -> anyhow::Result<Vec<f64>> {
@@ -138,13 +172,18 @@ fn build_collage_segment(
     rng: &mut ChaCha8Rng,
     images: &[PathBuf],
     duration: f64,
+    options: &PlanOptions,
 ) -> anyhow::Result<Segment> {
     anyhow::ensure!(!images.is_empty(), "cannot build a collage without images");
 
-    let requested = rng.random_range(1..=4).min(images.len().max(1));
+    let max_requested = options.max_images_per_collage.min(4).min(images.len());
+    let min_requested = options.min_images_per_collage.min(max_requested).max(1);
+    let requested = rng.random_range(min_requested..=max_requested);
+    let mut pool = images.to_vec();
     let mut chosen = Vec::with_capacity(requested);
     for _ in 0..requested {
-        let image = images.choose(rng).expect("images is not empty").clone();
+        let index = rng.random_range(0..pool.len());
+        let image = pool.swap_remove(index);
         chosen.push(image);
     }
 
@@ -158,8 +197,16 @@ fn build_video_segment(
     rng: &mut ChaCha8Rng,
     videos: &[VideoAsset],
     desired_duration: f64,
+    recent_videos: &VecDeque<PathBuf>,
 ) -> Option<Segment> {
-    let video = videos.choose(rng)?;
+    let fresh_videos = videos
+        .iter()
+        .filter(|video| !recent_videos.contains(&video.path))
+        .collect::<Vec<_>>();
+    let video = fresh_videos
+        .choose(rng)
+        .copied()
+        .or_else(|| videos.choose(rng))?;
     let duration = desired_duration.min(video.duration).max(0.1);
     let max_start = (video.duration - duration).max(0.0);
     let start = if max_start > 0.0 {
@@ -175,6 +222,20 @@ fn build_video_segment(
             start,
         },
     })
+}
+
+fn remember_video(segment: &Segment, window: usize, recent_videos: &mut VecDeque<PathBuf>) {
+    if window == 0 {
+        recent_videos.clear();
+        return;
+    }
+
+    if let SegmentKind::VideoClip { video, .. } = &segment.kind {
+        recent_videos.push_back(video.clone());
+        while recent_videos.len() > window {
+            recent_videos.pop_front();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -202,6 +263,9 @@ mod tests {
                 max_segment: 3.0,
                 segments: None,
                 collage_chance: 0.5,
+                min_images_per_collage: 1,
+                max_images_per_collage: 4,
+                avoid_repeat_window: 2,
                 seed: Some(7),
             },
         )
@@ -229,6 +293,9 @@ mod tests {
                 max_segment: 2.0,
                 segments: None,
                 collage_chance: 1.0,
+                min_images_per_collage: 1,
+                max_images_per_collage: 4,
+                avoid_repeat_window: 2,
                 seed: Some(2),
             },
         )
@@ -256,6 +323,9 @@ mod tests {
                 max_segment: 4.0,
                 segments: Some(12),
                 collage_chance: 1.0,
+                min_images_per_collage: 1,
+                max_images_per_collage: 4,
+                avoid_repeat_window: 2,
                 seed: Some(42),
             },
         )
@@ -263,5 +333,112 @@ mod tests {
 
         assert_eq!(plan.segments.len(), 12);
         assert!((plan.total_duration() - 10.0).abs() < 0.000_001);
+    }
+
+    #[test]
+    fn collage_image_count_respects_config_without_duplicates_when_possible() {
+        let inventory = MediaInventory {
+            images: vec![path("a.jpg"), path("b.jpg"), path("c.jpg"), path("d.jpg")],
+            videos: vec![],
+        };
+        let plan = build_plan(
+            &inventory,
+            &PlanOptions {
+                duration: 3.0,
+                min_segment: 1.0,
+                max_segment: 1.0,
+                segments: Some(3),
+                collage_chance: 1.0,
+                min_images_per_collage: 3,
+                max_images_per_collage: 3,
+                avoid_repeat_window: 2,
+                seed: Some(4),
+            },
+        )
+        .unwrap();
+
+        for segment in plan.segments {
+            let SegmentKind::Collage { images } = segment.kind else {
+                panic!("expected collage");
+            };
+            let mut sorted = images.clone();
+            sorted.sort();
+            sorted.dedup();
+            assert_eq!(images.len(), 3);
+            assert_eq!(sorted.len(), 3);
+        }
+    }
+
+    #[test]
+    fn video_selection_avoids_recent_repeats_when_possible() {
+        let inventory = MediaInventory {
+            images: vec![],
+            videos: vec![
+                VideoAsset {
+                    path: path("a.mp4"),
+                    duration: 30.0,
+                },
+                VideoAsset {
+                    path: path("b.mp4"),
+                    duration: 30.0,
+                },
+                VideoAsset {
+                    path: path("c.mp4"),
+                    duration: 30.0,
+                },
+            ],
+        };
+        let plan = build_plan(
+            &inventory,
+            &PlanOptions {
+                duration: 5.0,
+                min_segment: 1.0,
+                max_segment: 1.0,
+                segments: Some(5),
+                collage_chance: 0.0,
+                min_images_per_collage: 1,
+                max_images_per_collage: 4,
+                avoid_repeat_window: 1,
+                seed: Some(10),
+            },
+        )
+        .unwrap();
+
+        let videos = plan
+            .segments
+            .iter()
+            .map(|segment| match &segment.kind {
+                SegmentKind::VideoClip { video, .. } => video,
+                SegmentKind::Collage { .. } => panic!("expected video"),
+            })
+            .collect::<Vec<_>>();
+
+        assert!(videos.windows(2).all(|pair| pair[0] != pair[1]));
+    }
+
+    #[test]
+    fn invalid_collage_count_fails_cleanly() {
+        let inventory = MediaInventory {
+            images: vec![path("a.jpg")],
+            videos: vec![],
+        };
+        let err = build_plan(
+            &inventory,
+            &PlanOptions {
+                duration: 1.0,
+                min_segment: 1.0,
+                max_segment: 1.0,
+                segments: Some(1),
+                collage_chance: 1.0,
+                min_images_per_collage: 2,
+                max_images_per_collage: 1,
+                avoid_repeat_window: 2,
+                seed: Some(1),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(err.contains("max_images_per_collage"));
     }
 }

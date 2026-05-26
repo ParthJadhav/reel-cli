@@ -11,21 +11,46 @@ use tempfile::TempDir;
 
 use crate::planner::{ReelPlan, SegmentKind};
 
-const VIDEO_AUDIO_VOLUME: f64 = 0.5;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncoderPreference {
+    Auto,
+    Software,
+    Videotoolbox,
+    Nvenc,
+    Qsv,
+    Amf,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transition {
+    None,
+    Fade,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum VideoEncoder {
-    Hardware,
     Software,
+    Ffmpeg(String),
 }
 
 #[derive(Debug, Clone)]
 pub struct RenderOptions {
     pub width: u32,
     pub height: u32,
+    pub fps: u32,
     pub duration: f64,
-    pub song: String,
+    pub song: Option<String>,
     pub output: PathBuf,
+    pub encoder: EncoderPreference,
+    pub encoder_name: Option<String>,
+    pub crf: u8,
+    pub preset: String,
+    pub hardware_bitrate: String,
+    pub transition: Transition,
+    pub transition_duration: f64,
+    pub soundtrack_volume: f64,
+    pub clip_volume: f64,
+    pub normalize_audio: bool,
 }
 
 pub fn render(plan: &ReelPlan, options: &RenderOptions) -> anyhow::Result<()> {
@@ -37,59 +62,27 @@ pub fn render(plan: &ReelPlan, options: &RenderOptions) -> anyhow::Result<()> {
         .tempdir()
         .context("failed to create temporary workspace")?;
 
-    let song = resolve_song(&options.song, &temp)?;
-    let encoder = default_video_encoder();
+    let song = resolve_song(options.song.as_deref(), &temp)?;
+    let encoders = encoder_candidates(options);
+    eprintln!(
+        "Using encoder preference: {}",
+        encoders
+            .iter()
+            .map(VideoEncoder::label)
+            .collect::<Vec<_>>()
+            .join(" -> ")
+    );
     let mut segment_paths = Vec::with_capacity(plan.segments.len());
 
     for (index, segment) in plan.segments.iter().enumerate() {
+        eprintln!(
+            "Rendering segment {}/{} ({:.1}s)...",
+            index + 1,
+            plan.segments.len(),
+            segment.duration
+        );
         let segment_path = temp.path().join(format!("segment-{index:05}.mp4"));
-        let result = match &segment.kind {
-            SegmentKind::Collage { images } => render_collage(
-                images,
-                segment.duration,
-                options.width,
-                options.height,
-                &segment_path,
-                encoder,
-            ),
-            SegmentKind::VideoClip { video, start } => render_video_clip(
-                video,
-                *start,
-                segment.duration,
-                options.width,
-                options.height,
-                &segment_path,
-                encoder,
-            ),
-        };
-        if let Err(err) = result {
-            if encoder == VideoEncoder::Hardware {
-                eprintln!(
-                    "Hardware encoding failed for segment {index}; retrying with software encoder: {err}"
-                );
-                match &segment.kind {
-                    SegmentKind::Collage { images } => render_collage(
-                        images,
-                        segment.duration,
-                        options.width,
-                        options.height,
-                        &segment_path,
-                        VideoEncoder::Software,
-                    )?,
-                    SegmentKind::VideoClip { video, start } => render_video_clip(
-                        video,
-                        *start,
-                        segment.duration,
-                        options.width,
-                        options.height,
-                        &segment_path,
-                        VideoEncoder::Software,
-                    )?,
-                }
-            } else {
-                return Err(err);
-            }
-        }
+        render_segment(segment, options, &segment_path, &encoders)?;
         segment_paths.push(segment_path);
     }
 
@@ -97,7 +90,7 @@ pub fn render(plan: &ReelPlan, options: &RenderOptions) -> anyhow::Result<()> {
     write_concat_file(&concat_file, &segment_paths)?;
 
     let final_temp = temp.path().join("final.mp4");
-    mux_segments(&concat_file, &song, options.duration, &final_temp)?;
+    mux_segments(&concat_file, song.as_deref(), options, &final_temp)?;
 
     if let Some(parent) = options.output.parent() {
         fs::create_dir_all(parent)
@@ -109,11 +102,75 @@ pub fn render(plan: &ReelPlan, options: &RenderOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn default_video_encoder() -> VideoEncoder {
-    if cfg!(target_os = "macos") && ffmpeg_encoder_available("h264_videotoolbox") {
-        VideoEncoder::Hardware
+fn render_segment(
+    segment: &crate::planner::Segment,
+    options: &RenderOptions,
+    output: &Path,
+    encoders: &[VideoEncoder],
+) -> anyhow::Result<()> {
+    let mut last_error = None;
+    for encoder in encoders {
+        let result = match &segment.kind {
+            SegmentKind::Collage { images } => {
+                render_collage(images, segment.duration, output, options, encoder)
+            }
+            SegmentKind::VideoClip { video, start } => {
+                render_video_clip(video, *start, segment.duration, options, output, encoder)
+            }
+        };
+
+        match result {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                eprintln!(
+                    "Encoder {} failed; trying next available encoder: {err}",
+                    encoder.label()
+                );
+                last_error = Some(err);
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no video encoders were available")))
+}
+
+fn encoder_candidates(options: &RenderOptions) -> Vec<VideoEncoder> {
+    let mut encoders = Vec::new();
+    if let Some(name) = options.encoder_name.as_deref() {
+        push_encoder(&mut encoders, VideoEncoder::Ffmpeg(name.trim().to_owned()));
     } else {
-        VideoEncoder::Software
+        match options.encoder {
+            EncoderPreference::Auto => {
+                for name in ["h264_videotoolbox", "h264_nvenc", "h264_qsv", "h264_amf"] {
+                    if ffmpeg_encoder_available(name) {
+                        push_encoder(&mut encoders, VideoEncoder::Ffmpeg(name.to_owned()));
+                    }
+                }
+            }
+            EncoderPreference::Software => {}
+            EncoderPreference::Videotoolbox => push_encoder(
+                &mut encoders,
+                VideoEncoder::Ffmpeg("h264_videotoolbox".to_owned()),
+            ),
+            EncoderPreference::Nvenc => {
+                push_encoder(&mut encoders, VideoEncoder::Ffmpeg("h264_nvenc".to_owned()))
+            }
+            EncoderPreference::Qsv => {
+                push_encoder(&mut encoders, VideoEncoder::Ffmpeg("h264_qsv".to_owned()))
+            }
+            EncoderPreference::Amf => {
+                push_encoder(&mut encoders, VideoEncoder::Ffmpeg("h264_amf".to_owned()))
+            }
+        }
+    }
+
+    push_encoder(&mut encoders, VideoEncoder::Software);
+    encoders
+}
+
+fn push_encoder(encoders: &mut Vec<VideoEncoder>, encoder: VideoEncoder) {
+    if !encoders.contains(&encoder) {
+        encoders.push(encoder);
     }
 }
 
@@ -131,21 +188,37 @@ fn ffmpeg_encoder_available(name: &str) -> bool {
     encoders.contains(name)
 }
 
-fn append_video_encoder(command: &mut Command, encoder: VideoEncoder) {
+impl VideoEncoder {
+    fn label(&self) -> &str {
+        match self {
+            VideoEncoder::Software => "libx264",
+            VideoEncoder::Ffmpeg(name) => name.as_str(),
+        }
+    }
+}
+
+fn append_video_encoder(command: &mut Command, encoder: &VideoEncoder, options: &RenderOptions) {
     match encoder {
-        VideoEncoder::Hardware => {
+        VideoEncoder::Ffmpeg(name) => {
             command.args([
                 "-c:v",
-                "h264_videotoolbox",
+                name,
                 "-b:v",
-                "8000k",
+                options.hardware_bitrate.as_str(),
                 "-pix_fmt",
                 "yuv420p",
             ]);
         }
         VideoEncoder::Software => {
             command.args([
-                "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                "-c:v",
+                "libx264",
+                "-preset",
+                options.preset.as_str(),
+                "-crf",
+                &options.crf.to_string(),
+                "-pix_fmt",
+                "yuv420p",
             ]);
         }
     }
@@ -170,7 +243,11 @@ fn ensure_tool(tool: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn resolve_song(song: &str, temp: &TempDir) -> anyhow::Result<PathBuf> {
+fn resolve_song(song: Option<&str>, temp: &TempDir) -> anyhow::Result<Option<PathBuf>> {
+    let Some(song) = song else {
+        return Ok(None);
+    };
+
     if looks_like_url(song) {
         ensure_tool("yt-dlp")?;
         let template = temp.path().join("song.%(ext)s");
@@ -190,7 +267,7 @@ fn resolve_song(song: &str, temp: &TempDir) -> anyhow::Result<PathBuf> {
             .context("failed to run yt-dlp")?;
         anyhow::ensure!(status.success(), "yt-dlp failed to download soundtrack");
 
-        find_downloaded_song(temp.path())
+        find_downloaded_song(temp.path()).map(Some)
     } else {
         let path = PathBuf::from(song);
         anyhow::ensure!(
@@ -200,6 +277,7 @@ fn resolve_song(song: &str, temp: &TempDir) -> anyhow::Result<PathBuf> {
         );
         path.canonicalize()
             .with_context(|| format!("failed to canonicalize song path {}", path.display()))
+            .map(Some)
     }
 }
 
@@ -219,10 +297,9 @@ fn find_downloaded_song(temp: &Path) -> anyhow::Result<PathBuf> {
 fn render_collage(
     source_images: &[PathBuf],
     duration: f64,
-    width: u32,
-    height: u32,
     output: &Path,
-    encoder: VideoEncoder,
+    options: &RenderOptions,
+    encoder: &VideoEncoder,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         !source_images.is_empty(),
@@ -250,7 +327,7 @@ fn render_collage(
     command
         .args([
             "-filter_complex",
-            &collage_filter(images.len(), width, height),
+            &collage_filter(images.len(), duration, options),
         ])
         .args([
             "-map",
@@ -260,10 +337,10 @@ fn render_collage(
             "-t",
             &seconds(duration),
             "-r",
-            "30",
+            &options.fps.to_string(),
         ])
         .args(["-c:a", "aac", "-b:a", "128k", "-shortest"]);
-    append_video_encoder(&mut command, encoder);
+    append_video_encoder(&mut command, encoder, options);
     command.arg(output);
 
     run(command, "render collage segment")
@@ -282,17 +359,20 @@ fn normalized_collage_inputs(images: &[PathBuf]) -> Vec<PathBuf> {
     }
 }
 
-fn collage_filter(count: usize, width: u32, height: u32) -> String {
+fn collage_filter(count: usize, duration: f64, options: &RenderOptions) -> String {
+    let width = options.width;
+    let height = options.height;
+    let finish = final_video_filter(duration, options);
     match count {
         1 => format!(
-            "[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1,format=yuv420p[outv]"
+            "[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1{finish}[outv]"
         ),
         2 => {
             let tile_h = height / 2;
             format!(
                 "[0:v]scale={width}:{tile_h}:force_original_aspect_ratio=increase,crop={width}:{tile_h},setsar=1[v0];\
                  [1:v]scale={width}:{tile_h}:force_original_aspect_ratio=increase,crop={width}:{tile_h},setsar=1[v1];\
-                 [v0][v1]xstack=inputs=2:layout=0_0|0_{tile_h},format=yuv420p[outv]"
+                 [v0][v1]xstack=inputs=2:layout=0_0|0_{tile_h}{finish}[outv]"
             )
         }
         _ => {
@@ -303,28 +383,65 @@ fn collage_filter(count: usize, width: u32, height: u32) -> String {
                  [1:v]scale={tile_w}:{tile_h}:force_original_aspect_ratio=increase,crop={tile_w}:{tile_h},setsar=1[v1];\
                  [2:v]scale={tile_w}:{tile_h}:force_original_aspect_ratio=increase,crop={tile_w}:{tile_h},setsar=1[v2];\
                  [3:v]scale={tile_w}:{tile_h}:force_original_aspect_ratio=increase,crop={tile_w}:{tile_h},setsar=1[v3];\
-                 [v0][v1][v2][v3]xstack=inputs=4:layout=0_0|{tile_w}_0|0_{tile_h}|{tile_w}_{tile_h},format=yuv420p[outv]"
+                 [v0][v1][v2][v3]xstack=inputs=4:layout=0_0|{tile_w}_0|0_{tile_h}|{tile_w}_{tile_h}{finish}[outv]"
             )
         }
     }
+}
+
+fn final_video_filter(duration: f64, options: &RenderOptions) -> String {
+    let mut filter = format!(",fps={},format=yuv420p", options.fps);
+    if options.transition == Transition::Fade && options.transition_duration > 0.0 {
+        let fade_duration = options.transition_duration.min(duration / 2.0);
+        if fade_duration > 0.0 {
+            let fade_out_start = (duration - fade_duration).max(0.0);
+            filter.push_str(&format!(
+                ",fade=t=in:st=0:d={},fade=t=out:st={}:d={}",
+                seconds(fade_duration),
+                seconds(fade_out_start),
+                seconds(fade_duration)
+            ));
+        }
+    }
+    filter
 }
 
 fn render_video_clip(
     video: &Path,
     start: f64,
     duration: f64,
-    width: u32,
-    height: u32,
+    options: &RenderOptions,
     output: &Path,
-    encoder: VideoEncoder,
+    encoder: &VideoEncoder,
 ) -> anyhow::Result<()> {
     let video_filter = format!(
-        "scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1,fps=30,format=yuv420p[outv]"
+        "scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},setsar=1{}[outv]",
+        options.width,
+        options.height,
+        options.width,
+        options.height,
+        final_video_filter(duration, options)
     );
     if video_has_audio(video)? {
-        render_video_clip_with_audio(video, start, duration, &video_filter, output, encoder)
+        render_video_clip_with_audio(
+            video,
+            start,
+            duration,
+            &video_filter,
+            output,
+            options,
+            encoder,
+        )
     } else {
-        render_video_clip_with_silence(video, start, duration, &video_filter, output, encoder)
+        render_video_clip_with_silence(
+            video,
+            start,
+            duration,
+            &video_filter,
+            output,
+            options,
+            encoder,
+        )
     }
 }
 
@@ -334,10 +451,12 @@ fn render_video_clip_with_audio(
     duration: f64,
     video_filter: &str,
     output: &Path,
-    encoder: VideoEncoder,
+    options: &RenderOptions,
+    encoder: &VideoEncoder,
 ) -> anyhow::Result<()> {
     let filter = format!(
-        "{video_filter};[0:a:0]volume={VIDEO_AUDIO_VOLUME},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[outa]"
+        "{video_filter};[0:a:0]volume={},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[outa]",
+        options.clip_volume
     );
     let mut command = Command::new("ffmpeg");
     command
@@ -353,7 +472,7 @@ fn render_video_clip_with_audio(
             "[outa]",
         ])
         .args(["-c:a", "aac", "-b:a", "128k", "-shortest"]);
-    append_video_encoder(&mut command, encoder);
+    append_video_encoder(&mut command, encoder, options);
     command.arg(output);
 
     run(command, "render video segment")
@@ -365,7 +484,8 @@ fn render_video_clip_with_silence(
     duration: f64,
     video_filter: &str,
     output: &Path,
-    encoder: VideoEncoder,
+    options: &RenderOptions,
+    encoder: &VideoEncoder,
 ) -> anyhow::Result<()> {
     let mut command = Command::new("ffmpeg");
     command
@@ -389,7 +509,7 @@ fn render_video_clip_with_silence(
             "1:a:0",
         ])
         .args(["-c:a", "aac", "-b:a", "128k", "-shortest"]);
-    append_video_encoder(&mut command, encoder);
+    append_video_encoder(&mut command, encoder, options);
     command.arg(output);
 
     run(command, "render silent video segment")
@@ -441,22 +561,46 @@ fn escape_concat_path(path: &Path) -> String {
 
 fn mux_segments(
     concat_file: &Path,
-    song: &Path,
-    duration: f64,
+    song: Option<&Path>,
+    options: &RenderOptions,
     output: &Path,
 ) -> anyhow::Result<()> {
     let mut command = Command::new("ffmpeg");
     command
         .args(["-hide_banner", "-loglevel", "error", "-y"])
         .args(["-f", "concat", "-safe", "0", "-i"])
-        .arg(concat_file)
-        .args(["-stream_loop", "-1", "-i"])
-        .arg(song)
-        .args([
-            "-filter_complex",
-            "[0:a:0]aresample=48000[clipa];[1:a:0]aresample=48000[songa];[songa][clipa]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]",
-        ])
-        .args(["-t", &seconds(duration), "-map", "0:v:0", "-map", "[aout]"])
+        .arg(concat_file);
+
+    if let Some(song) = song {
+        let normalize = if options.normalize_audio { "1" } else { "0" };
+        let filter = format!(
+            "[0:a:0]aresample=48000[clipa];[1:a:0]volume={},aresample=48000[songa];[clipa][songa]amix=inputs=2:duration=first:dropout_transition=0:normalize={normalize}[aout]",
+            options.soundtrack_volume
+        );
+        command
+            .args(["-stream_loop", "-1", "-i"])
+            .arg(song)
+            .args(["-filter_complex", &filter])
+            .args([
+                "-t",
+                &seconds(options.duration),
+                "-map",
+                "0:v:0",
+                "-map",
+                "[aout]",
+            ]);
+    } else {
+        command.args([
+            "-t",
+            &seconds(options.duration),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0",
+        ]);
+    }
+
+    command
         .args([
             "-c:v",
             "copy",
