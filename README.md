@@ -29,6 +29,52 @@ sudo apt-get install ffmpeg
 python3 -m pip install yt-dlp
 ```
 
+## Install
+
+### Homebrew
+
+The Homebrew formula lives in `ParthJadhav/homebrew-tap`.
+
+Because this repository is private, make sure GitHub CLI has set up Git credentials before installing from the tap:
+
+```bash
+gh auth login
+gh auth setup-git
+brew tap ParthJadhav/tap
+brew install ParthJadhav/tap/vid-cli
+```
+
+### Prebuilt Release
+
+Download the right archive from the latest GitHub release:
+
+```bash
+gh release download v0.1.1 \
+  --repo ParthJadhav/vid-cli \
+  --pattern 'vid-cli-v0.1.1-aarch64-apple-darwin.tar.gz'
+
+tar -xzf vid-cli-v0.1.1-aarch64-apple-darwin.tar.gz
+install -m 0755 vid-cli ~/.local/bin/vid-cli
+```
+
+Use `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, or `x86_64-pc-windows-msvc.zip` for other platforms.
+
+### Cargo
+
+```bash
+cargo install --git https://github.com/ParthJadhav/vid-cli --tag v0.1.1
+```
+
+For private repository access, run `gh auth setup-git` first.
+
+### From Source
+
+```bash
+git clone https://github.com/ParthJadhav/vid-cli.git
+cd vid-cli
+cargo install --path .
+```
+
 ## Quick Start
 
 ```bash
@@ -110,4 +156,4 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features --locked
 ```
 
-CI runs the same checks on pushes and pull requests. Pushing a tag like `v0.1.0` builds release archives for Linux, macOS Intel, macOS Apple Silicon, and Windows.
+CI runs the same checks on pushes and pull requests. Pushing a tag like `v0.1.1` builds release archives for Linux, macOS Intel, macOS Apple Silicon, and Windows.

@@ -5,6 +5,7 @@ use clap::{Parser, ValueEnum};
 #[derive(Debug, Parser)]
 #[command(
     name = "vid-cli",
+    version,
     about = "Create a reel from random image collages, random video clips, and a song."
 )]
 pub struct Args {
