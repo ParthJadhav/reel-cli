@@ -3,13 +3,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use anyhow::Context;
+
 #[derive(Debug, Clone)]
 pub struct SafePaths {
     pub input_dir: PathBuf,
     pub output_file: PathBuf,
 }
 
-pub fn validate_paths(input: &Path, output: &Path) -> anyhow::Result<SafePaths> {
+pub fn validate_input_dir(input: &Path) -> anyhow::Result<PathBuf> {
     let input_dir = input
         .canonicalize()
         .with_context(|| format!("input folder does not exist: {}", input.display()))?;
@@ -19,6 +21,11 @@ pub fn validate_paths(input: &Path, output: &Path) -> anyhow::Result<SafePaths> 
         input.display()
     );
 
+    Ok(input_dir)
+}
+
+pub fn validate_paths(input: &Path, output: &Path) -> anyhow::Result<SafePaths> {
+    let input_dir = validate_input_dir(input)?;
     let output_file = absolute_output(output)?;
     let output_parent = output_file
         .parent()
@@ -109,8 +116,6 @@ fn canonicalize_existing_prefix(path: &Path) -> anyhow::Result<PathBuf> {
     Ok(canonical)
 }
 
-use anyhow::Context;
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -129,6 +134,17 @@ mod tests {
         let err = validate_paths(&input, &output).unwrap_err().to_string();
 
         assert!(err.contains("must not be inside"));
+    }
+
+    #[test]
+    fn validates_input_folder_without_output_path() {
+        let temp = tempdir().unwrap();
+        let input = temp.path().join("input");
+        fs::create_dir(&input).unwrap();
+
+        let input_dir = validate_input_dir(&input).unwrap();
+
+        assert_eq!(input_dir, input.canonicalize().unwrap());
     }
 
     #[test]

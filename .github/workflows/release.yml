@@ -9,6 +9,9 @@ env:
   CARGO_TERM_COLOR: always
   BIN_NAME: vid-cli
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: Build ${{ matrix.target }}

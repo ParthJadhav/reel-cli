@@ -53,23 +53,36 @@ pub fn build_plan(inventory: &MediaInventory, options: &PlanOptions) -> anyhow::
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let mut segments = Vec::new();
     let mut recent_videos = VecDeque::new();
-    let durations = segment_durations(&mut rng, options)?;
 
-    for desired in durations {
-        let use_collage = choose_collage(&mut rng, inventory, options.collage_chance);
+    if let Some(count) = options.segments {
+        for desired in exact_segment_durations(&mut rng, options.duration, count)? {
+            let segment =
+                build_segment(&mut rng, inventory, options, desired, &recent_videos, true)?;
+            remember_video(&segment, options.avoid_repeat_window, &mut recent_videos);
+            segments.push(segment);
+        }
 
-        let segment = if use_collage {
-            build_collage_segment(&mut rng, &inventory.images, desired, options)?
-        } else {
-            build_video_segment(&mut rng, &inventory.videos, desired, &recent_videos)
-                .or_else(|| {
-                    build_collage_segment(&mut rng, &inventory.images, desired, options).ok()
-                })
-                .ok_or_else(|| anyhow::anyhow!("no usable videos or images found"))?
-        };
+        let total_duration: f64 = segments.iter().map(|segment| segment.duration).sum();
+        anyhow::ensure!(
+            (total_duration - options.duration).abs() < 0.001,
+            "available media cannot fill --duration with the requested exact --segments count"
+        );
+    } else {
+        let mut elapsed = 0.0;
+        while elapsed < options.duration {
+            let remaining = options.duration - elapsed;
+            let desired = random_segment_duration(&mut rng, options, remaining);
+            let segment =
+                build_segment(&mut rng, inventory, options, desired, &recent_videos, false)?;
+            anyhow::ensure!(
+                segment.duration > 0.0,
+                "selected media produced a zero-length segment"
+            );
 
-        remember_video(&segment, options.avoid_repeat_window, &mut recent_videos);
-        segments.push(segment);
+            elapsed += segment.duration;
+            remember_video(&segment, options.avoid_repeat_window, &mut recent_videos);
+            segments.push(segment);
+        }
     }
 
     Ok(ReelPlan { seed, segments })
@@ -98,22 +111,6 @@ fn validate_options(options: &PlanOptions) -> anyhow::Result<()> {
         "max_images_per_collage must be greater than or equal to min_images_per_collage"
     );
     Ok(())
-}
-
-fn segment_durations(rng: &mut ChaCha8Rng, options: &PlanOptions) -> anyhow::Result<Vec<f64>> {
-    if let Some(count) = options.segments {
-        return exact_segment_durations(rng, options.duration, count);
-    }
-
-    let mut durations = Vec::new();
-    let mut elapsed = 0.0;
-    while elapsed < options.duration {
-        let remaining = options.duration - elapsed;
-        let duration = random_segment_duration(rng, options, remaining);
-        elapsed += duration;
-        durations.push(duration);
-    }
-    Ok(durations)
 }
 
 fn exact_segment_durations(
@@ -168,6 +165,39 @@ fn choose_collage(rng: &mut ChaCha8Rng, inventory: &MediaInventory, collage_chan
     }
 }
 
+fn build_segment(
+    rng: &mut ChaCha8Rng,
+    inventory: &MediaInventory,
+    options: &PlanOptions,
+    desired_duration: f64,
+    recent_videos: &VecDeque<PathBuf>,
+    require_full_duration: bool,
+) -> anyhow::Result<Segment> {
+    let use_collage = choose_collage(rng, inventory, options.collage_chance);
+
+    if use_collage {
+        return build_collage_segment(rng, &inventory.images, desired_duration, options);
+    }
+
+    build_video_segment(
+        rng,
+        &inventory.videos,
+        desired_duration,
+        recent_videos,
+        require_full_duration,
+    )
+    .or_else(|| build_collage_segment(rng, &inventory.images, desired_duration, options).ok())
+    .ok_or_else(|| {
+        if require_full_duration && !inventory.videos.is_empty() && inventory.images.is_empty() {
+            anyhow::anyhow!(
+                "no video is long enough to fill an exact segment; reduce --segments or add longer media"
+            )
+        } else {
+            anyhow::anyhow!("no usable videos or images found")
+        }
+    })
+}
+
 fn build_collage_segment(
     rng: &mut ChaCha8Rng,
     images: &[PathBuf],
@@ -198,16 +228,27 @@ fn build_video_segment(
     videos: &[VideoAsset],
     desired_duration: f64,
     recent_videos: &VecDeque<PathBuf>,
+    require_full_duration: bool,
 ) -> Option<Segment> {
-    let fresh_videos = videos
+    let usable_videos = videos
         .iter()
+        .filter(|video| video.duration > 0.0)
+        .filter(|video| !require_full_duration || video.duration + 0.001 >= desired_duration)
+        .collect::<Vec<_>>();
+    let fresh_videos = usable_videos
+        .iter()
+        .copied()
         .filter(|video| !recent_videos.contains(&video.path))
         .collect::<Vec<_>>();
     let video = fresh_videos
         .choose(rng)
         .copied()
-        .or_else(|| videos.choose(rng))?;
-    let duration = desired_duration.min(video.duration).max(0.1);
+        .or_else(|| usable_videos.choose(rng).copied())?;
+    let duration = if require_full_duration {
+        desired_duration
+    } else {
+        desired_duration.min(video.duration)
+    };
     let max_start = (video.duration - duration).max(0.0);
     let start = if max_start > 0.0 {
         rng.random_range(0.0..=max_start)
@@ -310,6 +351,38 @@ mod tests {
     }
 
     #[test]
+    fn short_video_only_plan_keeps_adding_clips_until_duration_is_covered() {
+        let inventory = MediaInventory {
+            images: vec![],
+            videos: vec![VideoAsset {
+                path: path("short.mp4"),
+                duration: 0.4,
+            }],
+        };
+        let plan = build_plan(
+            &inventory,
+            &PlanOptions {
+                duration: 1.0,
+                min_segment: 1.0,
+                max_segment: 1.0,
+                segments: None,
+                collage_chance: 0.0,
+                min_images_per_collage: 1,
+                max_images_per_collage: 4,
+                avoid_repeat_window: 2,
+                seed: Some(2),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(plan.segments.len(), 3);
+        assert!((plan.total_duration() - 1.0).abs() < 0.000_001);
+        assert!(plan.segments.iter().all(|segment| {
+            matches!(segment.kind, SegmentKind::VideoClip { .. }) && segment.duration <= 0.4
+        }));
+    }
+
+    #[test]
     fn exact_segment_count_overrides_min_and_max_segment_duration() {
         let inventory = MediaInventory {
             images: vec![path("a.jpg"), path("b.jpg")],
@@ -333,6 +406,35 @@ mod tests {
 
         assert_eq!(plan.segments.len(), 12);
         assert!((plan.total_duration() - 10.0).abs() < 0.000_001);
+    }
+
+    #[test]
+    fn exact_segments_fail_when_videos_are_too_short_to_fill_them() {
+        let inventory = MediaInventory {
+            images: vec![],
+            videos: vec![VideoAsset {
+                path: path("short.mp4"),
+                duration: 0.4,
+            }],
+        };
+        let err = build_plan(
+            &inventory,
+            &PlanOptions {
+                duration: 1.0,
+                min_segment: 1.0,
+                max_segment: 1.0,
+                segments: Some(1),
+                collage_chance: 0.0,
+                min_images_per_collage: 1,
+                max_images_per_collage: 4,
+                avoid_repeat_window: 2,
+                seed: Some(2),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(err.contains("no video is long enough"));
     }
 
     #[test]

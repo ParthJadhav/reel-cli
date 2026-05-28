@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, ValueEnum};
 
@@ -9,16 +9,26 @@ use clap::{Parser, ValueEnum};
     about = "Create a reel from random image collages, random video clips, and a song."
 )]
 pub struct Args {
+    /// Check required runtime tools and exit.
+    #[arg(long)]
+    pub doctor: bool,
+
     /// Folder containing source images and videos. This folder is only read.
-    #[arg(long, value_name = "FOLDER")]
-    pub path: PathBuf,
+    #[arg(
+        short = 'p',
+        long,
+        visible_alias = "input",
+        value_name = "FOLDER",
+        required_unless_present = "doctor"
+    )]
+    pub path: Option<PathBuf>,
 
     /// Reel duration in seconds.
-    #[arg(long, value_name = "SECONDS", default_value_t = 30.0)]
+    #[arg(short = 'd', long, value_name = "SECONDS", default_value_t = 30.0)]
     pub duration: f64,
 
     /// Local audio/video path or a YouTube/video URL to use as the soundtrack.
-    #[arg(long, value_name = "PATH_OR_URL")]
+    #[arg(short = 's', long, value_name = "PATH_OR_URL")]
     pub song: Option<String>,
 
     /// Output mp4 path. It must not be inside the input folder.
@@ -65,11 +75,11 @@ pub struct Args {
     #[arg(long, default_value_t = 2)]
     pub avoid_repeat_window: usize,
 
-    /// Visual transition between segments.
+    /// Visual treatment for segment boundaries.
     #[arg(long, value_enum, default_value_t = CliTransition::Fade)]
     pub transition: CliTransition,
 
-    /// Fade transition duration in seconds. Use 0 with --transition fade to disable the fade.
+    /// Fade-in/fade-out duration in seconds. Use 0 with --transition fade to disable the fade.
     #[arg(long, default_value_t = 0.25)]
     pub transition_duration: f64,
 
@@ -116,13 +126,21 @@ pub struct Args {
 
 impl Args {
     pub fn validate(&self) -> anyhow::Result<()> {
+        if self.doctor {
+            return Ok(());
+        }
+
+        anyhow::ensure!(
+            self.path.is_some(),
+            "--path is required unless you are running --doctor"
+        );
         anyhow::ensure!(self.duration > 0.0, "--duration must be greater than 0");
         anyhow::ensure!(
             self.width >= 64 && self.height >= 64,
             "--width and --height must be at least 64"
         );
         anyhow::ensure!(
-            self.width.is_multiple_of(2) && self.height.is_multiple_of(2),
+            self.width % 2 == 0 && self.height % 2 == 0,
             "--width and --height must be even"
         );
         anyhow::ensure!(
@@ -186,6 +204,12 @@ impl Args {
 
         Ok(())
     }
+
+    pub fn input_path(&self) -> anyhow::Result<&Path> {
+        self.path
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--path is required unless you are running --doctor"))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -202,4 +226,36 @@ pub enum CliEncoder {
     Nvenc,
     Qsv,
     Amf,
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::Args;
+
+    #[test]
+    fn doctor_does_not_require_input_path() {
+        let args = Args::try_parse_from(["vid-cli", "--doctor"]).unwrap();
+
+        assert!(args.doctor);
+        assert!(args.path.is_none());
+        args.validate().unwrap();
+    }
+
+    #[test]
+    fn render_requires_input_path() {
+        let err = Args::try_parse_from(["vid-cli"]).unwrap_err().to_string();
+
+        assert!(err.contains("--path <FOLDER>"));
+    }
+
+    #[test]
+    fn path_aliases_parse_to_same_field() {
+        let short = Args::try_parse_from(["vid-cli", "-p", "media"]).unwrap();
+        let alias = Args::try_parse_from(["vid-cli", "--input", "media"]).unwrap();
+
+        assert_eq!(short.path.unwrap(), std::path::PathBuf::from("media"));
+        assert_eq!(alias.path.unwrap(), std::path::PathBuf::from("media"));
+    }
 }

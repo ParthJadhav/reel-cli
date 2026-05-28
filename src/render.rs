@@ -1,6 +1,8 @@
 use std::{
+    collections::HashMap,
     ffi::OsStr,
-    fs,
+    fs::{self, File},
+    io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::OnceLock,
@@ -63,7 +65,7 @@ pub fn render(plan: &ReelPlan, options: &RenderOptions) -> anyhow::Result<()> {
         .context("failed to create temporary workspace")?;
 
     let song = resolve_song(options.song.as_deref(), &temp)?;
-    let encoders = encoder_candidates(options);
+    let mut encoders = encoder_candidates(options);
     eprintln!(
         "Using encoder preference: {}",
         encoders
@@ -73,6 +75,7 @@ pub fn render(plan: &ReelPlan, options: &RenderOptions) -> anyhow::Result<()> {
             .join(" -> ")
     );
     let mut segment_paths = Vec::with_capacity(plan.segments.len());
+    let mut audio_cache = HashMap::new();
 
     for (index, segment) in plan.segments.iter().enumerate() {
         eprintln!(
@@ -82,7 +85,13 @@ pub fn render(plan: &ReelPlan, options: &RenderOptions) -> anyhow::Result<()> {
             segment.duration
         );
         let segment_path = temp.path().join(format!("segment-{index:05}.mp4"));
-        render_segment(segment, options, &segment_path, &encoders)?;
+        render_segment(
+            segment,
+            options,
+            &segment_path,
+            &mut encoders,
+            &mut audio_cache,
+        )?;
         segment_paths.push(segment_path);
     }
 
@@ -92,12 +101,7 @@ pub fn render(plan: &ReelPlan, options: &RenderOptions) -> anyhow::Result<()> {
     let final_temp = temp.path().join("final.mp4");
     mux_segments(&concat_file, song.as_deref(), options, &final_temp)?;
 
-    if let Some(parent) = options.output.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-    fs::copy(&final_temp, &options.output)
-        .with_context(|| format!("failed to write output {}", options.output.display()))?;
+    persist_output(&final_temp, &options.output)?;
 
     Ok(())
 }
@@ -106,17 +110,24 @@ fn render_segment(
     segment: &crate::planner::Segment,
     options: &RenderOptions,
     output: &Path,
-    encoders: &[VideoEncoder],
+    encoders: &mut Vec<VideoEncoder>,
+    audio_cache: &mut HashMap<PathBuf, bool>,
 ) -> anyhow::Result<()> {
     let mut last_error = None;
-    for encoder in encoders {
+    while let Some(encoder) = encoders.first().cloned() {
         let result = match &segment.kind {
             SegmentKind::Collage { images } => {
-                render_collage(images, segment.duration, output, options, encoder)
+                render_collage(images, segment.duration, output, options, &encoder)
             }
-            SegmentKind::VideoClip { video, start } => {
-                render_video_clip(video, *start, segment.duration, options, output, encoder)
-            }
+            SegmentKind::VideoClip { video, start } => render_video_clip(
+                video,
+                *start,
+                segment.duration,
+                options,
+                output,
+                &encoder,
+                audio_cache,
+            ),
         };
 
         match result {
@@ -127,6 +138,7 @@ fn render_segment(
                     encoder.label()
                 );
                 last_error = Some(err);
+                encoders.remove(0);
             }
         }
     }
@@ -275,6 +287,11 @@ fn resolve_song(song: Option<&str>, temp: &TempDir) -> anyhow::Result<Option<Pat
             "song path does not exist: {}",
             path.display()
         );
+        anyhow::ensure!(
+            path.is_file(),
+            "song path is not a file: {}",
+            path.display()
+        );
         path.canonicalize()
             .with_context(|| format!("failed to canonicalize song path {}", path.display()))
             .map(Some)
@@ -413,6 +430,7 @@ fn render_video_clip(
     options: &RenderOptions,
     output: &Path,
     encoder: &VideoEncoder,
+    audio_cache: &mut HashMap<PathBuf, bool>,
 ) -> anyhow::Result<()> {
     let video_filter = format!(
         "scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},setsar=1{}[outv]",
@@ -422,7 +440,16 @@ fn render_video_clip(
         options.height,
         final_video_filter(duration, options)
     );
-    if video_has_audio(video)? {
+    let has_audio = match audio_cache.get(video) {
+        Some(has_audio) => *has_audio,
+        None => {
+            let has_audio = video_has_audio(video)?;
+            audio_cache.insert(video.to_path_buf(), has_audio);
+            has_audio
+        }
+    };
+
+    if has_audio {
         render_video_clip_with_audio(
             video,
             start,
@@ -616,6 +643,37 @@ fn mux_segments(
     run(command, "combine rendered segments and soundtrack")
 }
 
+fn persist_output(source: &Path, destination: &Path) -> anyhow::Result<()> {
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
+
+    let mut source_file =
+        File::open(source).with_context(|| format!("failed to open {}", source.display()))?;
+    let mut temp_output = tempfile::Builder::new()
+        .prefix(".vid-cli-")
+        .suffix(".mp4.tmp")
+        .tempfile_in(parent)
+        .with_context(|| format!("failed to create temporary output in {}", parent.display()))?;
+
+    {
+        let target_file = temp_output.as_file_mut();
+        io::copy(&mut source_file, target_file)
+            .with_context(|| format!("failed to write output {}", destination.display()))?;
+        target_file
+            .sync_all()
+            .with_context(|| format!("failed to sync output {}", destination.display()))?;
+    }
+
+    temp_output
+        .persist(destination)
+        .map(|_| ())
+        .map_err(|err| err.error)
+        .with_context(|| format!("failed to replace output {}", destination.display()))
+}
+
 fn run(mut command: Command, label: &str) -> anyhow::Result<()> {
     let output = command
         .output()
@@ -630,4 +688,32 @@ fn run(mut command: Command, label: &str) -> anyhow::Result<()> {
 
 fn seconds(value: f64) -> String {
     format!("{value:.3}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persist_output_replaces_existing_file_atomically() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source.mp4");
+        let destination = temp.path().join("out.mp4");
+        fs::write(&source, b"new video").unwrap();
+        fs::write(&destination, b"old video").unwrap();
+
+        persist_output(&source, &destination).unwrap();
+
+        assert_eq!(fs::read(destination).unwrap(), b"new video");
+    }
+
+    #[test]
+    fn resolve_song_rejects_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let err = resolve_song(Some(temp.path().to_str().unwrap()), &temp)
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("song path is not a file"));
+    }
 }

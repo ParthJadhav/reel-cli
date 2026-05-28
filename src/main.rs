@@ -1,18 +1,29 @@
 use clap::Parser;
 use vid_cli::{
     cli::{Args, CliEncoder, CliTransition},
+    doctor,
     media::discover,
     planner::{PlanOptions, SegmentKind, build_plan},
     render::{EncoderPreference, RenderOptions, Transition, render},
-    safety::validate_paths,
+    safety::{validate_input_dir, validate_paths},
 };
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    if args.doctor {
+        return doctor::run();
+    }
+
     args.validate()?;
 
-    let paths = validate_paths(&args.path, &args.output)?;
-    let inventory = discover(&paths.input_dir)?;
+    let input_path = args.input_path()?;
+    let (input_dir, output_file) = if args.dry_run {
+        (validate_input_dir(input_path)?, None)
+    } else {
+        let paths = validate_paths(input_path, &args.output)?;
+        (paths.input_dir, Some(paths.output_file))
+    };
+    let inventory = discover(&input_dir)?;
     let plan = build_plan(
         &inventory,
         &PlanOptions {
@@ -41,6 +52,7 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let output_file = output_file.expect("output path is validated unless dry-run is set");
     eprintln!(
         "Rendering {}x{} at {} fps for {:.1}s...",
         args.width, args.height, args.fps, args.duration
@@ -54,7 +66,7 @@ fn main() -> anyhow::Result<()> {
             fps: args.fps,
             duration: args.duration,
             song: args.song,
-            output: paths.output_file.clone(),
+            output: output_file.clone(),
             encoder: encoder_preference(args.encoder),
             encoder_name: args.encoder_name,
             crf: args.crf,
@@ -68,7 +80,7 @@ fn main() -> anyhow::Result<()> {
         },
     )?;
 
-    println!("{}", paths.output_file.display());
+    println!("{}", output_file.display());
     Ok(())
 }
 
@@ -93,6 +105,7 @@ fn transition(transition: CliTransition) -> Transition {
 fn print_plan(plan: &vid_cli::planner::ReelPlan) {
     println!("seed: {}", plan.seed);
     println!("segments: {}", plan.segments.len());
+    println!("duration: {:.2}s", plan.total_duration());
     for (index, segment) in plan.segments.iter().enumerate() {
         match &segment.kind {
             SegmentKind::Collage { images } => {

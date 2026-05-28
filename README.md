@@ -8,13 +8,13 @@
 - Optional soundtrack from a local file or a URL supported by `yt-dlp`.
 - Audio mixer controls for soundtrack volume, source clip volume, and mix normalization.
 - GPU-aware encoder selection with software fallback.
-- Fade or hard-cut transitions.
+- Per-segment fade in/out or hard cuts.
 - Reproducible randomization with `--seed`.
 - Dry-run mode that prints the generated edit plan without rendering.
 
 ## Requirements
 
-- Rust stable
+- Rust 1.85 or newer
 - `ffmpeg` and `ffprobe`
 - `yt-dlp` only when `--song` is a URL
 
@@ -28,6 +28,14 @@ brew install ffmpeg yt-dlp
 sudo apt-get install ffmpeg
 python3 -m pip install yt-dlp
 ```
+
+Check your local setup:
+
+```bash
+vid-cli --doctor
+```
+
+When running from a source checkout, use `cargo run -- --doctor`.
 
 ## Install
 
@@ -75,10 +83,12 @@ cd vid-cli
 cargo install --path .
 ```
 
+For one-off source checkout runs, prefix examples with `cargo run --`.
+
 ## Quick Start
 
 ```bash
-cargo run -- \
+vid-cli \
   --path /path/to/media \
   --song ./music.mp3 \
   --duration 30 \
@@ -88,19 +98,25 @@ cargo run -- \
 `--song` is optional. If you omit it, the reel keeps source-video audio where available and uses silence for image-only segments.
 
 ```bash
-cargo run -- --path /path/to/media --duration 15 --output ./reel.mp4
+vid-cli --path /path/to/media --duration 15 --output ./reel.mp4
 ```
 
 Preview the random edit without rendering:
 
 ```bash
-cargo run -- --path /path/to/media --duration 20 --dry-run --seed 42
+vid-cli --path /path/to/media --duration 20 --dry-run --seed 42
+```
+
+Short aliases are available for common flags:
+
+```bash
+vid-cli -p /path/to/media -s ./music.mp3 -d 30 -o ./reel.mp4
 ```
 
 ## Useful Options
 
 ```bash
-cargo run -- \
+vid-cli \
   --path /path/to/media \
   --song "https://www.youtube.com/watch?v=..." \
   --duration 30 \
@@ -123,6 +139,7 @@ Segment controls:
 - `--collage-chance 0.45` controls how often collages are chosen when both images and videos exist.
 - `--min-images-per-collage` and `--max-images-per-collage` control collage density.
 - `--avoid-repeat-window` reduces repeated source videos in nearby segments when enough videos exist.
+- `--transition fade` applies a fade in and fade out to each segment; use `--transition none` for hard cuts.
 
 Audio controls:
 

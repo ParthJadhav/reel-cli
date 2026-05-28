@@ -4,6 +4,7 @@ use std::{
 };
 
 use anyhow::Context;
+use rayon::prelude::*;
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone)]
@@ -25,7 +26,8 @@ impl MediaInventory {
 }
 
 pub fn discover(input_dir: &Path) -> anyhow::Result<MediaInventory> {
-    let mut inventory = MediaInventory::default();
+    let mut images = Vec::new();
+    let mut video_paths = Vec::new();
 
     for entry in WalkDir::new(input_dir).follow_links(false).into_iter() {
         let entry = entry.with_context(|| format!("failed to read {}", input_dir.display()))?;
@@ -35,21 +37,27 @@ pub fn discover(input_dir: &Path) -> anyhow::Result<MediaInventory> {
 
         let path = entry.path().to_path_buf();
         if is_image(&path) {
-            inventory.images.push(path);
+            images.push(path);
         } else if is_video(&path) {
-            match probe_duration(&path) {
-                Ok(duration) if duration > 0.25 => {
-                    inventory.videos.push(VideoAsset { path, duration })
-                }
-                Ok(_) => {}
-                Err(err) => eprintln!("Skipping unreadable video {}: {err}", path.display()),
-            }
+            video_paths.push(path);
         }
     }
 
-    inventory.images.sort();
-    inventory.videos.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(inventory)
+    let mut videos = video_paths
+        .into_par_iter()
+        .filter_map(|path| match probe_duration(&path) {
+            Ok(duration) if duration > 0.25 => Some(VideoAsset { path, duration }),
+            Ok(_) => None,
+            Err(err) => {
+                eprintln!("Skipping unreadable video {}: {err}", path.display());
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+
+    images.sort();
+    videos.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(MediaInventory { images, videos })
 }
 
 fn is_image(path: &Path) -> bool {

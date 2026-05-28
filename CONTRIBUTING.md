@@ -4,9 +4,10 @@ Thanks for improving `vid-cli`.
 
 ## Local Setup
 
-Install Rust stable, FFmpeg, and FFprobe. Install `yt-dlp` if you want to test URL soundtracks.
+Install Rust 1.85 or newer, FFmpeg, and FFprobe. Install `yt-dlp` if you want to test URL soundtracks.
 
 ```bash
+cargo run -- --doctor
 cargo build
 cargo test --all-features --locked
 ```
