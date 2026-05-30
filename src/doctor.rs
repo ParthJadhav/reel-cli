@@ -29,7 +29,7 @@ pub fn run() -> anyhow::Result<()> {
     ];
 
     let mut missing_required = Vec::new();
-    println!("vid-cli setup check");
+    println!("reel-cli setup check");
     for tool in tools {
         match tool_version(tool.name) {
             Ok(version) => println!("[ok]   {:<7} {} ({})", tool.name, version, tool.note),
@@ -47,7 +47,7 @@ pub fn run() -> anyhow::Result<()> {
     }
 
     anyhow::bail!(
-        "missing required tool(s): {}. Install with `brew install ffmpeg` on macOS or `sudo apt-get install ffmpeg` on Debian/Ubuntu.",
+        "missing required tool(s): {}. Run the reel-cli installer again or install FFmpeg from your package manager.",
         missing_required.join(", ")
     )
 }

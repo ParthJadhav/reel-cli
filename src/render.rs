@@ -60,7 +60,7 @@ pub fn render(plan: &ReelPlan, options: &RenderOptions) -> anyhow::Result<()> {
     ensure_tool("ffprobe")?;
 
     let temp = tempfile::Builder::new()
-        .prefix("vid-cli-")
+        .prefix("reel-cli-")
         .tempdir()
         .context("failed to create temporary workspace")?;
 
@@ -653,7 +653,7 @@ fn persist_output(source: &Path, destination: &Path) -> anyhow::Result<()> {
     let mut source_file =
         File::open(source).with_context(|| format!("failed to open {}", source.display()))?;
     let mut temp_output = tempfile::Builder::new()
-        .prefix(".vid-cli-")
+        .prefix(".reel-cli-")
         .suffix(".mp4.tmp")
         .tempfile_in(parent)
         .with_context(|| format!("failed to create temporary output in {}", parent.display()))?;

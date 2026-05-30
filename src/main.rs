@@ -1,5 +1,5 @@
 use clap::Parser;
-use vid_cli::{
+use reel_cli::{
     cli::{Args, CliEncoder, CliTransition},
     doctor,
     media::discover,
@@ -102,7 +102,7 @@ fn transition(transition: CliTransition) -> Transition {
     }
 }
 
-fn print_plan(plan: &vid_cli::planner::ReelPlan) {
+fn print_plan(plan: &reel_cli::planner::ReelPlan) {
     println!("seed: {}", plan.seed);
     println!("segments: {}", plan.segments.len());
     println!("duration: {:.2}s", plan.total_duration());

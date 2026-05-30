@@ -92,7 +92,7 @@ pub fn probe_duration(path: &Path) -> anyhow::Result<f64> {
         ])
         .arg(path)
         .output()
-        .context("failed to run ffprobe; install ffmpeg to use vid-cli")?;
+        .context("failed to run ffprobe; install ffmpeg to use reel-cli")?;
 
     if !output.status.success() {
         anyhow::bail!(

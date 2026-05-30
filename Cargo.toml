@@ -1,11 +1,11 @@
 [package]
-name = "vid-cli"
+name = "reel-cli"
 version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Create short reels from folders of images and videos with FFmpeg."
 readme = "README.md"
-repository = "https://github.com/ParthJadhav/vid-cli"
+repository = "https://github.com/ParthJadhav/reel-cli"
 keywords = ["video", "reels", "ffmpeg", "cli"]
 categories = ["command-line-utilities", "multimedia::video"]
 

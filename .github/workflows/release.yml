@@ -7,7 +7,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  BIN_NAME: vid-cli
+  BIN_NAME: reel-cli
 
 permissions:
   contents: read
@@ -56,7 +56,7 @@ jobs:
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/${BIN_NAME}" "dist/${BIN_NAME}"
           cp README.md dist/
-          tar -czf "${BIN_NAME}-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" -C dist .
+          tar -czf "${BIN_NAME}-${{ matrix.target }}.tar.gz" -C dist .
 
       - name: Package windows
         if: matrix.archive == 'zip'
@@ -65,7 +65,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist
           Copy-Item "target/${{ matrix.target }}/release/$env:BIN_NAME.exe" "dist/$env:BIN_NAME.exe"
           Copy-Item README.md dist/
-          Compress-Archive -Path dist/* -DestinationPath "$env:BIN_NAME-${{ github.ref_name }}-${{ matrix.target }}.zip"
+          Compress-Archive -Path dist/* -DestinationPath "$env:BIN_NAME-${{ matrix.target }}.zip"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7

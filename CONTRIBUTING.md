@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for improving `vid-cli`.
+Thanks for improving `reel-cli`.
 
 ## Local Setup
 

@@ -4,7 +4,7 @@ use clap::{Parser, ValueEnum};
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "vid-cli",
+    name = "reel-cli",
     version,
     about = "Create a reel from random image collages, random video clips, and a song."
 )]
@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn doctor_does_not_require_input_path() {
-        let args = Args::try_parse_from(["vid-cli", "--doctor"]).unwrap();
+        let args = Args::try_parse_from(["reel-cli", "--doctor"]).unwrap();
 
         assert!(args.doctor);
         assert!(args.path.is_none());
@@ -245,15 +245,15 @@ mod tests {
 
     #[test]
     fn render_requires_input_path() {
-        let err = Args::try_parse_from(["vid-cli"]).unwrap_err().to_string();
+        let err = Args::try_parse_from(["reel-cli"]).unwrap_err().to_string();
 
         assert!(err.contains("--path <FOLDER>"));
     }
 
     #[test]
     fn path_aliases_parse_to_same_field() {
-        let short = Args::try_parse_from(["vid-cli", "-p", "media"]).unwrap();
-        let alias = Args::try_parse_from(["vid-cli", "--input", "media"]).unwrap();
+        let short = Args::try_parse_from(["reel-cli", "-p", "media"]).unwrap();
+        let alias = Args::try_parse_from(["reel-cli", "--input", "media"]).unwrap();
 
         assert_eq!(short.path.unwrap(), std::path::PathBuf::from("media"));
         assert_eq!(alias.path.unwrap(), std::path::PathBuf::from("media"));
