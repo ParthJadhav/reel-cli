@@ -482,7 +482,7 @@ fn render_video_clip_with_audio(
     encoder: &VideoEncoder,
 ) -> anyhow::Result<()> {
     let filter = format!(
-        "{video_filter};[0:a:0]volume={},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[outa]",
+        "{video_filter};[0:a:0]volume={},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad[outa]",
         options.clip_volume
     );
     let mut command = Command::new("ffmpeg");
